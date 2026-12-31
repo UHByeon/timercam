@@ -95,38 +95,9 @@ while :; do
     fi
     sleep 3
 done
-# Verify the kernel load and the module bytes from the logical partition
-# Android actually mounted. Only the disposable userdebug guest is inspected.
-if ! grep -F 'Loaded kernel module /vendor/lib/modules/virtio_snd.ko' "$out/emulator.log" \
-    | tee "$out/guest-module.log"; then
-    echo "The Android kernel did not report loading the VirtIO sound module."
-    exit 1
-fi
-
-guest_adb_mode() {
-    local mode=$1 uid=$2
-    local deadline=$((SECONDS + 25))
-    timeout 10 "$adb" -s "$serial" "$mode"
-    until [[ "$(timeout 4 "$adb" -s "$serial" shell id -u 2>/dev/null | tr -d '\r' || true)" == "$uid" ]]; do
-        if (( SECONDS >= deadline )); then
-            echo "The guest ADB did not switch to $mode."
-            return 1
-        fi
-        sleep 1
-    done
-}
-
-guest_adb_mode root 0
-guest_module=$(timeout 10 "$adb" -s "$serial" shell sha256sum /vendor/lib/modules/virtio_snd.ko | tr -d '\r')
-printf '%s\n' "$guest_module" | tee -a "$out/guest-module.log"
-timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards \
-    > "$out/guest-sound-card.log" 2>&1 || true
-guest_adb_mode unroot 2000
-read -r expected_hash _ < <(sha256sum "$module")
-if [[ "$guest_module" != "$expected_hash "* ]]; then
-    echo "The guest did not mount the expected VirtIO module."
-    exit 1
-fi
+# Verify from the running guest. The host serial log varies by emulator build.
+bash "$project/qa/emulator/check_guest_module.sh" "$adb" "$serial" "$module" \
+    2>&1 | tee "$out/guest-module.log"
 
 shopt -s nullglob
 registrations=()

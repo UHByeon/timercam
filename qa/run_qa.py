@@ -254,12 +254,9 @@ def main():
         shell("input", "keyevent", "KEYCODE_WAKEUP")
         shell("wm", "dismiss-keyguard")
         if args.grpc_only:
-            if not evaluate("Virtual microphone → Android AudioRecord CAMCORDER", probe, "grpc-camcorder", 5):
-                evaluate("Virtual microphone → Android AudioRecord MIC", probe, "grpc-mic", 1)
-            evaluate("Virtual microphone → Android MediaRecorder", platform_control, "grpc")
-            evaluate("TimerCam with display on", app_baseline, True)
-            if not evaluate("TimerCam with 90-second lock and automatic save", lock_test, True):
-                raise RuntimeError("TimerCam failed the locked recording with the virtual microphone.")
+            if not qualify_microphone("Virtual microphone", "grpc"):
+                raise RuntimeError("The virtual microphone failed Android input qualification.")
+            verify_timer_cam("the virtual microphone", True)
         else:
             with closing(emulator_mic(out.parent / "host-passthrough.wav")) as microphone:
                 microphone.set_host_passthrough(True)
