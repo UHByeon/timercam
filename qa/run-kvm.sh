@@ -9,6 +9,7 @@ tools="$sdk/cmdline-tools/latest/bin"
 emulator="$sdk/emulator/emulator"
 adb="$sdk/platform-tools/adb"
 image='system-images;android-35;default;x86_64'
+image_dir="$sdk/system-images/android-35/default/x86_64"
 avd=TimerCam_KVM_API35
 serial=emulator-5554
 grpc_port=8554
@@ -43,6 +44,12 @@ trap cleanup EXIT
     exit 1
 }
 "$emulator" -accel-check | tee "$out/kvm.log"
+module="$project/qa/emulator/virtio_snd.ko"
+vendor_image="$run/vendor-timercam.img"
+python3 "$project/qa/emulator/make_vendor.py" "$image_dir" "$module" "$vendor_image"     > "$out/vendor-image.log" 2>&1 || {
+    cat "$out/vendor-image.log"
+    exit 1
+}
 printf 'no\n' | "$tools/avdmanager" create avd --name "$avd" --package "$image" --device pixel_6
 
 python3 -m venv "$run/python"
@@ -58,7 +65,7 @@ mkdir -p "$run/proto"
 
 "$adb" start-server
 # Keep the guest VirtIO microphone, with audio supplied by the authenticated controller.
-"$emulator" -avd "$avd" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
+"$emulator" -avd "$avd" -vendor "$vendor_image" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
     -no-snapshot -no-metrics -crash-report-mode disabled -camera-back emulated -camera-front none \
     -audio none -allow-host-audio -grpc "$grpc_port" -grpc-use-token \
     -cores 2 -memory 3072 -skin 432x960 > "$out/emulator.log" 2>&1 &
@@ -78,7 +85,12 @@ while :; do
     fi
     sleep 3
 done
-timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards > "$out/guest-sound-card.log" 2>&1 || true
+timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards | tee "$out/guest-sound-card.log"
+grep -qi 'virtio' "$out/guest-sound-card.log"
+guest_module=$(timeout 10 "$adb" -s "$serial" shell sha256sum /vendor/lib/modules/virtio_snd.ko | tr -d '\r')
+printf '%s\n' "$guest_module" | tee "$out/guest-module.log"
+read -r expected_hash _ < <(sha256sum "$module")
+[[ "$guest_module" == "$expected_hash "* ]]
 
 shopt -s nullglob
 registrations=()

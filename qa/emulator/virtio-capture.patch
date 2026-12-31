@@ -1,0 +1,302 @@
+--- a/sound/virtio/virtio_pcm.c
++++ b/sound/virtio/virtio_pcm.c
+@@ -3,6 +3,7 @@
+  * virtio-snd: Virtio sound device
+  * Copyright (C) 2021 OpenSynergy GmbH
+  */
++#include <linux/math64.h>
+ #include <linux/moduleparam.h>
+ #include <linux/virtio_config.h>
+ 
+@@ -310,7 +311,48 @@
+ 	struct virtio_pcm_substream *vss =
+ 		container_of(work, struct virtio_pcm_substream, elapsed_period);
+ 
+-	snd_pcm_period_elapsed(vss->substream);
++	struct snd_pcm_substream *substream = vss->substream;
++	struct virtio_snd_queue *queue = virtsnd_pcm_queue(vss);
++	unsigned long flags, irqflags;
++	bool notify = false;
++
++	if (vss->direction == SNDRV_PCM_STREAM_PLAYBACK) {
++		snd_pcm_period_elapsed(substream);
++		return;
++	}
++
++	/*
++	 * Publish capture progress and notify ALSA in one stream-lock
++	 * transaction. Pointer queries between notifications see the last
++	 * published value, so they cannot consume a wrap before the callback.
++	 */
++	snd_pcm_stream_lock_irqsave(substream, flags);
++	spin_lock_irqsave(&vss->lock, irqflags);
++	if (vss->xfer_enabled && snd_pcm_running(substream)) {
++		notify = vss->capture_fault ||
++			 vss->capture_completed != vss->capture_published;
++		if (notify && !vss->capture_fault) {
++			u32 offset;
++
++			vss->capture_published = vss->capture_completed;
++			div_u64_rem(vss->capture_published, vss->buffer_bytes,
++				    &offset);
++			vss->hw_ptr = offset;
++		}
++	}
++	spin_unlock_irqrestore(&vss->lock, irqflags);
++
++	if (notify) {
++		snd_pcm_period_elapsed_under_stream_lock(substream);
++
++		spin_lock_irqsave(&queue->lock, irqflags);
++		spin_lock(&vss->lock);
++		if (vss->xfer_enabled)
++			virtsnd_pcm_capture_queue(vss);
++		spin_unlock(&vss->lock);
++		spin_unlock_irqrestore(&queue->lock, irqflags);
++	}
++	snd_pcm_stream_unlock_irqrestore(substream, flags);
+ }
+ 
+ /**
+--- a/sound/virtio/virtio_pcm.h
++++ b/sound/virtio/virtio_pcm.h
+@@ -37,6 +37,12 @@
+  *             the device side at resume.
+  * @msgs: Allocated I/O messages.
+  * @nmsgs: Number of allocated I/O messages.
++ * @capture_submitted: End of the last queued capture period, in bytes.
++ * @capture_completed: End of the last successful capture period, in bytes.
++ * @capture_published: End of the capture data last published to ALSA, in bytes.
++ * @capture_consumed: Bytes consumed by the application.
++ * @capture_appl_ptr: Last observed ALSA application position, in frames.
++ * @capture_fault: A failed, short or out-of-order capture completion.
+  * @msg_count: Number of pending I/O messages in the virtqueue.
+  * @msg_empty: Notify when msg_count is zero.
+  */
+@@ -53,6 +59,12 @@
+ 	spinlock_t lock;
+ 	size_t buffer_bytes;
+ 	size_t hw_ptr;
++	u64 capture_submitted;
++	u64 capture_completed;
++	u64 capture_published;
++	u64 capture_consumed;
++	snd_pcm_uframes_t capture_appl_ptr;
++	bool capture_fault;
+ 	bool xfer_enabled;
+ 	bool xfer_xrun;
+ 	bool stopped;
+@@ -118,11 +130,11 @@
+ 
+ void virtsnd_pcm_msg_free(struct virtio_pcm_substream *vss);
+ 
+-void virtsnd_pcm_msg_reset(struct virtio_pcm_substream *vss);
+-
+ int virtsnd_pcm_msg_send(struct virtio_pcm_substream *vss, unsigned long offset,
+ 			 unsigned long bytes);
+ 
++int virtsnd_pcm_capture_queue(struct virtio_pcm_substream *vss);
++
+ unsigned int virtsnd_pcm_msg_pending_num(struct virtio_pcm_substream *vss);
+ 
+ #endif /* VIRTIO_SND_PCM_H */
+--- a/sound/virtio/virtio_pcm_msg.c
++++ b/sound/virtio/virtio_pcm_msg.c
+@@ -3,6 +3,7 @@
+  * virtio-snd: Virtio sound device
+  * Copyright (C) 2021 OpenSynergy GmbH
+  */
++#include <linux/math64.h>
+ #include <sound/pcm_params.h>
+ 
+ #include "virtio_card.h"
+@@ -13,6 +14,7 @@
+  * @xfer: Request header payload.
+  * @status: Response header payload.
+  * @length: Data length in bytes.
++ * @offset: Start of this period within the DMA buffer.
+  * @sgs: Payload scatter-gather table.
+  */
+ struct virtio_pcm_msg {
+@@ -20,6 +22,7 @@
+ 	struct virtio_snd_pcm_xfer xfer;
+ 	struct virtio_snd_pcm_status status;
+ 	size_t length;
++	size_t offset;
+ 	struct scatterlist sgs[];
+ };
+ 
+@@ -151,6 +154,7 @@
+ 			return -ENOMEM;
+ 
+ 		msg->substream = vss;
++		msg->offset = i * period_bytes;
+ 		sg_init_one(&msg->sgs[PCM_MSG_SG_XFER], &msg->xfer,
+ 			    sizeof(msg->xfer));
+ 		sg_init_one(&msg->sgs[PCM_MSG_SG_STATUS], &msg->status,
+@@ -238,6 +242,8 @@
+ 						       GFP_ATOMIC);
+ 
+ 			if (rc) {
++				if (vss->direction == SNDRV_PCM_STREAM_CAPTURE)
++					msg->length -= n;
+ 				dev_err(&vdev->dev,
+ 					"SID %u: failed to send I/O message\n",
+ 					vss->sid);
+@@ -263,6 +269,41 @@
+ 	return 0;
+ }
+ 
++/*
++ * Keep one period of distance from a full wrap relative to ALSA's last
++ * published position. Never queue a period over samples the app can still
++ * read. Caller holds the RX queue and the substream locks.
++ */
++int virtsnd_pcm_capture_queue(struct virtio_pcm_substream *vss)
++{
++	unsigned int period_bytes = snd_pcm_lib_period_bytes(vss->substream);
++	unsigned int buffer_bytes = vss->buffer_bytes;
++	u64 consumed, limit;
++
++	if (vss->capture_fault)
++		return -EPIPE;
++
++	consumed = div_u64(vss->capture_consumed, period_bytes) * period_bytes;
++	limit = min(vss->capture_published + buffer_bytes - period_bytes,
++		    consumed + buffer_bytes);
++
++	while (vss->capture_submitted + period_bytes <= limit) {
++		u32 offset;
++		int rc;
++
++		div_u64_rem(vss->capture_submitted, buffer_bytes, &offset);
++		rc = virtsnd_pcm_msg_send(vss, offset, period_bytes);
++		if (rc) {
++			vss->capture_fault = true;
++			if (vss->xfer_enabled)
++				schedule_work(&vss->elapsed_period);
++			return rc;
++		}
++		vss->capture_submitted += period_bytes;
++	}
++	return 0;
++}
++
+ /**
+  * virtsnd_pcm_msg_pending_num() - Returns the number of pending I/O messages.
+  * @vss: VirtIO substream.
+@@ -309,18 +350,22 @@
+ 	 * the hw_ptr value is unconditionally advanced.
+ 	 */
+ 	spin_lock(&vss->lock);
+-	/*
+-	 * If the capture substream returned an incorrect status, then just
+-	 * increase the hw_ptr by the message size.
+-	 */
+-	if (vss->direction == SNDRV_PCM_STREAM_PLAYBACK ||
+-	    written_bytes <= sizeof(msg->status))
++	if (vss->direction == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		vss->hw_ptr += msg->length;
+-	else
+-		vss->hw_ptr += written_bytes - sizeof(msg->status);
+-
+-	if (vss->hw_ptr >= vss->buffer_bytes)
+-		vss->hw_ptr -= vss->buffer_bytes;
++		if (vss->hw_ptr >= vss->buffer_bytes)
++			vss->hw_ptr -= vss->buffer_bytes;
++	} else if (!vss->capture_fault && !READ_ONCE(vss->stopped)) {
++		u32 offset;
++
++		div_u64_rem(vss->capture_completed, vss->buffer_bytes,
++			    &offset);
++		if (offset != msg->offset ||
++		    written_bytes != msg->length + sizeof(msg->status) ||
++		    le32_to_cpu(msg->status.status) != VIRTIO_SND_S_OK)
++			vss->capture_fault = true;
++		else
++			vss->capture_completed += msg->length;
++	}
+ 
+ 	msg->length = 0;
+ 
+--- a/sound/virtio/virtio_pcm_ops.c
++++ b/sound/virtio/virtio_pcm_ops.c
+@@ -295,6 +295,15 @@
+ 			return rc;
+ 	}
+ 
++	if (vss->direction == SNDRV_PCM_STREAM_CAPTURE) {
++		vss->hw_ptr = 0;
++		vss->capture_submitted = 0;
++		vss->capture_completed = 0;
++		vss->capture_published = 0;
++		vss->capture_consumed = 0;
++		vss->capture_appl_ptr = 0;
++		vss->capture_fault = false;
++	}
+ 	vss->xfer_xrun = false;
+ 	vss->suspended = false;
+ 	vss->msg_count = 0;
+@@ -338,9 +347,13 @@
+ 		spin_lock_irqsave(&queue->lock, flags);
+ 		spin_lock(&vss->lock);
+ 		if (vss->direction == SNDRV_PCM_STREAM_CAPTURE)
+-			rc = virtsnd_pcm_msg_send(vss, 0, vss->buffer_bytes);
+-		if (!rc)
++			rc = virtsnd_pcm_capture_queue(vss);
++		if (!rc) {
+ 			vss->xfer_enabled = true;
++			if (vss->direction == SNDRV_PCM_STREAM_CAPTURE &&
++			    vss->capture_completed != vss->capture_published)
++				schedule_work(&vss->elapsed_period);
++		}
+ 		spin_unlock(&vss->lock);
+ 		spin_unlock_irqrestore(&queue->lock, flags);
+ 		if (rc)
+@@ -463,9 +476,10 @@
+ {
+ 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
+ 
+-	return snd_pcm_indirect_capture_pointer(substream,
+-		&vss->pcm_indirect,
+-		vss->hw_ptr);
++	if (READ_ONCE(vss->capture_fault))
++		return SNDRV_PCM_POS_XRUN;
++
++	return bytes_to_frames(substream->runtime, vss->hw_ptr);
+ }
+ 
+ static void virtsnd_pcm_trans_copy(struct snd_pcm_substream *substream,
+@@ -499,14 +513,29 @@
+ {
+ 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
+ 	struct virtio_snd_queue *queue = virtsnd_pcm_queue(vss);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	snd_pcm_uframes_t appl_ptr = runtime->control->appl_ptr;
++	snd_pcm_uframes_t frames;
+ 	unsigned long flags;
+-	int rc;
++	u64 consumed;
++	int rc = 0;
+ 
+ 	spin_lock_irqsave(&queue->lock, flags);
+ 	spin_lock(&vss->lock);
+ 
+-	rc = snd_pcm_indirect_capture_transfer(substream, &vss->pcm_indirect,
+-					       virtsnd_pcm_trans_copy);
++	frames = appl_ptr - vss->capture_appl_ptr;
++	if (appl_ptr < vss->capture_appl_ptr)
++		frames += runtime->boundary;
++	consumed = vss->capture_consumed + frames_to_bytes(runtime, frames);
++	if (vss->capture_fault || frames > runtime->buffer_size ||
++	    consumed > vss->capture_published) {
++		rc = -EPIPE;
++	} else {
++		vss->capture_appl_ptr = appl_ptr;
++		vss->capture_consumed = consumed;
++		if (vss->xfer_enabled)
++			rc = virtsnd_pcm_capture_queue(vss);
++	}
+ 
+ 	spin_unlock(&vss->lock);
+ 	spin_unlock_irqrestore(&queue->lock, flags);
