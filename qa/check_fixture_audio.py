@@ -28,10 +28,12 @@ def tone_fraction(samples, frequency):
 def measure(samples):
     window_count = len(samples) // WINDOW_SAMPLES
     tone_windows = []
+    quiet_windows = 0
     for index in range(window_count):
         start = index * WINDOW_SAMPLES
         window = samples[start : start + WINDOW_SAMPLES]
         if max(abs(sample) for sample in window) < 128:
+            quiet_windows += 1
             continue
         # Allow a small mismatch between host and emulator sample clocks.
         if max(tone_fraction(window, TARGET_HZ + delta) for delta in (-2, -1, 0, 1, 2)) >= 0.35:
@@ -44,6 +46,12 @@ def measure(samples):
         "first_tone_second": tone_windows[0] * WINDOW_MS / 1_000 if tone_windows else None,
         "last_tone_second": tone_windows[-1] * WINDOW_MS / 1_000 if tone_windows else None,
         "longest_tone_gap_ms": longest_gap * WINDOW_MS,
+        "quiet_seconds": quiet_windows * WINDOW_MS / 1_000,
+        "audible_without_reference_seconds": (window_count - quiet_windows - len(tone_windows)) * WINDOW_MS / 1_000,
+        "longest_interior_tone_gap_ms": max(
+            (end - start - 1 for start, end in zip(tone_windows, tone_windows[1:])),
+            default=0,
+        ) * WINDOW_MS,
     }
 
 
