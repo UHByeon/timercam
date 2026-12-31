@@ -83,4 +83,5 @@ done
 ffmpeg -nostdin -v error -f pulse -i mic_fixture.monitor -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
 python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-reference.m4a" --minimum-seconds 3 --maximum-gap-ms 200 | tee "$out/host-mic-reference.json"
 pactl list source-outputs short | tee "$out/emulator-audio-connection.log"
-python3 -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" 2>&1 | tee "$out/result.log"
+python3 -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" \
+    --kvm-preflight-log "$out/kvm.log" 2>&1 | tee "$out/result.log"

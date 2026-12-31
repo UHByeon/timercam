@@ -39,6 +39,8 @@ def main():
     parser.add_argument("serial", help="ADB serial of the dedicated, booted test emulator")
     parser.add_argument("--sdk", default=os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
     parser.add_argument("--output", type=Path, default=Path("timercam-qa-evidence"))
+    parser.add_argument("--kvm-preflight-log", type=Path,
+                        help="Result of the successful KVM probe before launching the emulator with -accel on")
     args = parser.parse_args()
 
     def sdk_tool(folder, name):
@@ -47,7 +49,14 @@ def main():
 
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    checked([sdk_tool("emulator", "emulator"), "-accel-check"], log=out / "acceleration.log")
+    acceleration_log = out / "acceleration.log"
+    if args.kvm_preflight_log:
+        preflight = args.kvm_preflight_log.read_text(encoding="utf-8")
+        acceleration_log.write_text(preflight, encoding="utf-8")
+        if not re.search(r"(?m)^accel:\s*\n0\s*\nKVM \(version \d+\) is installed and usable\.", preflight):
+            raise RuntimeError("The emulator's pre-launch KVM check did not pass.")
+    else:
+        checked([sdk_tool("emulator", "emulator"), "-accel-check"], log=acceleration_log)
     adb = [sdk_tool("platform-tools", "adb"), "-s", args.serial]
 
     def shell(*parts, timeout=30):
