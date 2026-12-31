@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import json
 import os
@@ -16,6 +17,7 @@ import time
 PACKAGE = "com.timercam.app"
 RUNNER = f"{PACKAGE}.test/{PACKAGE}.RecordingInstrumentation"
 ROOT = Path(__file__).resolve().parent
+MIC_OPEN = "QA_MIC_INPUT_OPEN"
 TEST_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError, StopIteration, ValueError, KeyError)
 
 
@@ -35,6 +37,34 @@ def checked(args, timeout=30, log=None):
         log.write_text(output, encoding="utf-8")
     if status:
         raise RuntimeError(f"{Path(args[0]).name} exited {status}\n{output}")
+    return output.strip()
+
+
+def checked_with_microphone(args, timeout, log, microphone):
+    """Attach only while the guest's current input stream is open."""
+    deadline = time.monotonic() + timeout
+    with log.open("w", encoding="utf-8") as writer, log.open(encoding="utf-8") as reader:
+        with subprocess.Popen(args, stdout=writer, stderr=subprocess.STDOUT) as process, ExitStack() as stack:
+            attached = False
+            try:
+                while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args[0], timeout)
+                    if not attached and any(line.strip() == MIC_OPEN for line in reader):
+                        stack.enter_context(microphone)
+                        attached = True
+                    time.sleep(0.025)
+                if attached:
+                    microphone.check_running()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    output = log.read_text(encoding="utf-8")
+    if process.returncode:
+        raise RuntimeError(f"Android instrumentation exited {process.returncode}. See {log.name}.\n{output}")
+    if not attached:
+        raise RuntimeError(f"Android did not report an open microphone. See {log.name}.\n{output}")
     return output.strip()
 
 
@@ -73,16 +103,23 @@ def main():
     if shell("getprop", "sys.boot_completed") != "1":
         raise RuntimeError("Wait for Android to finish booting before trying again.")
 
-    def instrument(mode, seconds, log_name, timeout, source=5, snapshot=False):
+    def instrument(mode, seconds, log_name, timeout, source=5, snapshot=False, inject=False):
         print(f"{datetime.now(timezone.utc).isoformat()} {log_name}: start {mode} for {seconds}s", flush=True)
         call = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "mode", mode,
                 "-e", "duration", str(seconds), "-e", "resolution", "1", "-e", "microphone", "true",
                 "-e", "audio_source", str(source), "-e", "lock_immediately", "true", RUNNER]
+        def record():
+            if not inject:
+                return checked(call, timeout=timeout, log=out / log_name)
+            trace = out.parent / f"injected-{Path(log_name).stem}-mic-trace.wav"
+            with closing(emulator_mic(trace)) as microphone:
+                return checked_with_microphone(call, timeout, out / log_name, microphone)
+
         if not snapshot:
-            return checked(call, timeout=timeout, log=out / log_name)
+            return record()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            job = pool.submit(checked, call, timeout, out / log_name)
+            job = pool.submit(record)
             start = time.monotonic()
             for offset in ((8, 65) if mode == "all" else (6,)):
                 while not job.done() and time.monotonic() < start + offset:
@@ -123,29 +160,30 @@ def main():
         return json.loads(line)[key]
 
     def probe(label, source):
-        report = instrument("audio_probe", 5, f"{label}.log", 45, source=source)
+        report = instrument("audio_probe", 5, f"{label}.log", 45, source=source, inject=label.startswith("grpc-"))
         if not instrumentation_passed(report):
             raise RuntimeError(f"Android AudioRecord probe failed. See {label}.log.")
         clip = out / f"{label}.wav"
         pull_cache("audio-probe.wav", clip)
         inspect_audio(clip, 4.5)
 
-    def platform_control():
-        platform = instrument("platform", 30, "platform.log", 100, snapshot=True)
-        control = out / "platform.mp4"
+    def platform_control(prefix):
+        log_name = f"{prefix}-platform.log"
+        platform = instrument("platform", 30, log_name, 100, snapshot=True, inject=prefix == "grpc")
+        control = out / f"{prefix}-platform.mp4"
         pull_cache("platform-control.mp4", control)
         inspect_audio(control, 29)
         if not instrumentation_passed(platform):
-            raise RuntimeError("Android control instrumentation did not pass. See platform.log.")
+            raise RuntimeError(f"Android control instrumentation did not pass. See {log_name}.")
         clip = json_result(platform, "platform_control")
         seconds = clip["duration_ms"] / 1_000
         if (abs(seconds - 30) > 1 or abs(clip["wall_elapsed_ms"] - 30_000) > 1_000
                 or clip["last_video_pts_us"] < 29_000_000 or clip["max_video_gap_us"] > 250_000
                 or clip["video_frames"] < 24 * seconds or abs(clip["audio_duration_us"] - 30_000_000) > 1_000_000):
-            raise RuntimeError("The emulator failed the Camera2 and MediaRecorder control. See platform.log.")
+            raise RuntimeError(f"The emulator failed the Camera2 and MediaRecorder control. See {log_name}.")
 
-    def app_baseline():
-        report = instrument("baseline", 12, "baseline.log", 85, snapshot=True)
+    def app_baseline(inject):
+        report = instrument("baseline", 12, "baseline.log", 85, snapshot=True, inject=inject)
         if not instrumentation_passed(report):
             raise RuntimeError("The unlocked app recording did not pass. See baseline.log.")
         clip = json_result(report, "recording")["recording"]
@@ -153,10 +191,10 @@ def main():
         checked([*adb, "pull", f"/sdcard/Movies/TimerCam/{clip['file']}", str(file)], timeout=45)
         inspect_audio(file, 11)
 
-    def lock_test():
+    def lock_test(inject):
         shell("cmd", "lock_settings", "set-disabled", "false")
         shell("wm", "dismiss-keyguard")
-        locked = instrument("all", 90, "locked.log", 210, snapshot=True)
+        locked = instrument("all", 90, "locked.log", 210, snapshot=True, inject=inject)
         name = re.search(r"MediaStore finalized (TimerCam_[0-9A-Za-z_.-]+\.mp4) with the display still off", locked)
         if name is None:
             raise RuntimeError("No published MP4 was reported while the display was off. See locked.log.")
@@ -180,32 +218,43 @@ def main():
                 shell("am", "force-stop", PACKAGE)
             return False
 
+    def qualify_microphone(label, prefix):
+        if not evaluate(f"{label} → Android AudioRecord CAMCORDER", probe, f"{prefix}-camcorder", 5):
+            evaluate(f"{label} → Android AudioRecord MIC", probe, f"{prefix}-mic", 1)
+            return False
+        return evaluate(f"{label} → Android MediaRecorder", platform_control, prefix)
+
+    def verify_timer_cam(label, inject):
+        print(f"Android PCM and MediaRecorder passed using {label}.")
+        if not evaluate("TimerCam with display on", app_baseline, inject):
+            raise RuntimeError(f"TimerCam failed the unlocked recording with {label}.")
+        if not evaluate("TimerCam with 90-second lock and automatic save", lock_test, inject):
+            raise RuntimeError(f"TimerCam failed the locked recording with {label}.")
+
     checked([*adb, "install", "-r", "-g", str(ROOT / "timercam-debug.apk")], timeout=120,
             log=out / "install-app.log")
     checked([*adb, "install", "-r", str(ROOT / "timercam-instrumentation.apk")], timeout=120,
             log=out / "install-instrumentation.log")
+
+    from emulator_microphone import VirtualMicrophone
+
+    def emulator_mic(trace):
+        return VirtualMicrophone(args.emulator_info, args.grpc_port, trace)
+
     previous = shell("cmd", "lock_settings", "get-disabled")
     if previous not in {"true", "false"}:
         raise RuntimeError("Cannot read the test emulator's keyguard setting.")
     try:
         shell("input", "keyevent", "KEYCODE_WAKEUP")
         shell("wm", "dismiss-keyguard")
-        evaluate("PulseAudio → Android AudioRecord CAMCORDER", probe, "pulse-camcorder", 5)
-        evaluate("PulseAudio → Android AudioRecord MIC", probe, "pulse-mic", 1)
-
-        from emulator_microphone import VirtualMicrophone
-
-        with VirtualMicrophone(args.emulator_info, args.grpc_port, out.parent / "injected-mic-trace.wav") as microphone:
-            raw_ok = evaluate("Virtual microphone → Android AudioRecord CAMCORDER", probe, "grpc-camcorder", 5)
-            if not raw_ok:
-                evaluate("Virtual microphone → Android AudioRecord MIC", probe, "grpc-mic", 1)
-            microphone.check_running()
-            control_ok = evaluate("Virtual microphone → Android MediaRecorder", platform_control)
-            baseline_ok = evaluate("TimerCam with display on", app_baseline)
-            locked_ok = evaluate("TimerCam with 90-second lock and automatic save", lock_test)
-            microphone.check_running()
-        if not all((raw_ok, control_ok, baseline_ok, locked_ok)):
-            raise RuntimeError("At least one required gRPC microphone, native recorder, or app check failed.")
+        with closing(emulator_mic(out.parent / "host-passthrough.wav")) as microphone:
+            microphone.set_host_passthrough(True)
+        if qualify_microphone("PulseAudio", "pulse"):
+            verify_timer_cam("PulseAudio", False)
+        elif qualify_microphone("Virtual microphone", "grpc"):
+            verify_timer_cam("the virtual microphone", True)
+        else:
+            raise RuntimeError("No emulator input passed the Android microphone checks.")
         print(f"PASS: 90-second locked recording, automatic save, video and audio. Evidence: {out}")
     finally:
         shell("cmd", "lock_settings", "set-disabled", previous)

@@ -42,22 +42,26 @@ class VirtualMicrophone:
         audio_format = AudioFormat(samplingRate=RATE, channels=AudioFormat.Mono,
                                    format=AudioFormat.AUD_FMT_S16, mode=AudioFormat.MODE_UNSPECIFIED)
         self.trace.with_suffix(".start.txt").write_text(f"{time.time():.6f}\n", encoding="utf-8")
-        deadline = time.monotonic()
-        with wave.open(str(self.trace), "wb") as capture:
+        start = deadline = time.monotonic()
+        with (wave.open(str(self.trace), "wb") as capture,
+              self.trace.with_suffix(".progress.tsv").open("w", encoding="utf-8", buffering=1) as progress):
             capture.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+            progress.write("producer_elapsed_seconds\tpcm_seconds_produced\n")
             offset = 0
+            packet_count = 0
             while not self.stop.wait(max(0, deadline - time.monotonic())):
                 packet = tone[offset:offset + packet_bytes]
                 capture.writeframesraw(packet)
+                packet_count += 1
+                if packet_count == 1 or packet_count % (RATE // SAMPLES_PER_PACKET) == 0:
+                    progress.write(f"{time.monotonic() - start:.3f}\t{packet_count * PACKET_SECONDS:.2f}\n")
                 yield AudioPacket(format=audio_format, audio=packet)
                 offset = (offset + packet_bytes) % len(tone)
                 deadline = max(deadline + PACKET_SECONDS, time.monotonic() - 0.25)
 
     def __enter__(self):
         try:
-            self.stub.setMicrophoneState(MicrophoneState(realAudioEnabled=False), timeout=10, metadata=self.auth)
-            if self.stub.getMicrophoneState(Empty(), timeout=5, metadata=self.auth).realAudioEnabled:
-                raise RuntimeError("Host microphone passthrough is still enabled.")
+            self.set_host_passthrough(False)
             self.stream = self.stub.injectAudio.future(self.packets(), timeout=420, metadata=self.auth)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -68,7 +72,7 @@ class VirtualMicrophone:
             raise RuntimeError("The gRPC microphone stream did not take over the emulator audio input.")
         except BaseException:
             self.stop.set()
-            self.channel.close()
+            self.close()
             raise
 
     def __exit__(self, *_):
@@ -79,7 +83,16 @@ class VirtualMicrophone:
         except grpc.FutureTimeoutError:
             self.stream.cancel()
         finally:
-            self.channel.close()
+            self.close()
+
+    def set_host_passthrough(self, enabled):
+        self.stub.setMicrophoneState(MicrophoneState(realAudioEnabled=enabled), timeout=10, metadata=self.auth)
+        actual = self.stub.getMicrophoneState(Empty(), timeout=5, metadata=self.auth).realAudioEnabled
+        if actual != enabled:
+            raise RuntimeError(f"Host microphone passthrough did not switch to {enabled}.")
+
+    def close(self):
+        self.channel.close()
 
     def check_running(self):
         if self.stream.done():

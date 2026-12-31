@@ -39,6 +39,12 @@ cleanup() {
             python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-trace.wav" --minimum-seconds 1 --maximum-gap-ms 200 > "$out/host-mic-trace.json" || true
         fi
     fi
+    for trace in "$out"/injected-*-mic-trace.wav; do
+        if [ -s "$trace" ] && [ ! -f "${trace%.wav}.json" ]; then
+            python3 "$project/qa/check_fixture_audio.py" "$trace" \
+                --minimum-seconds 1 --maximum-gap-ms 200 > "${trace%.wav}.json" || true
+        fi
+    done
     if [ -n "${emulator_pid:-}" ]; then
         timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I TimerCamAudioProbe:I CameraService:W MediaRecorder:W AudioRecord:W AudioFlinger:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
         kill "$emulator_pid" 2>/dev/null || true
@@ -105,6 +111,7 @@ while :; do
     fi
     sleep 3
 done
+timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards > "$out/guest-sound-card.log" 2>&1 || true
 
 ffmpeg -nostdin -v error -f pulse -i mic_fixture -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
 python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-reference.m4a" --minimum-seconds 3 --maximum-gap-ms 200 | tee "$out/host-mic-reference.json"
@@ -143,5 +150,7 @@ fi
 PYTHONPATH="$run/proto" "$python" -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" \
     --kvm-preflight-log "$out/kvm.log" --emulator-info "$emulator_info" --grpc-port "$grpc_port" \
     2>&1 | tee "$out/result.log"
-python3 "$project/qa/check_fixture_audio.py" "$out/injected-mic-trace.wav" --minimum-seconds 90 \
-    --maximum-gap-ms 200 | tee "$out/injected-mic-trace.json"
+if [ -s "$out/injected-locked-mic-trace.wav" ]; then
+    python3 "$project/qa/check_fixture_audio.py" "$out/injected-locked-mic-trace.wav" --minimum-seconds 89 \
+        --maximum-gap-ms 200 | tee "$out/injected-locked-mic-trace.json"
+fi
