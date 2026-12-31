@@ -46,7 +46,11 @@ cleanup() {
         fi
     done
     if [ -n "${emulator_pid:-}" ]; then
-        timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I TimerCamAudioProbe:I CameraService:W MediaRecorder:W AudioRecord:W AudioFlinger:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
+        timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s \
+            TimerCamCamera:I TimerCamAudioProbe:I CameraService:W MediaRecorder:W AudioRecord:W \
+            AudioFlinger:W android.hardware.audio@7.1-impl.ranchu:D AndroidRuntime:E '*:S' \
+            > "$out/android-recording.log" 2>&1 || true
+        timeout 8 "$adb" -s "$serial" logcat -d -b kernel -v threadtime > "$out/android-kernel.log" 2>&1 || true
         kill "$emulator_pid" 2>/dev/null || true
     fi
     if [ -n "${tone_pid:-}" ]; then
