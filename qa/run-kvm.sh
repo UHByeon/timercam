@@ -11,21 +11,27 @@ adb="$sdk/platform-tools/adb"
 image='system-images;android-35;default;x86_64'
 avd=TimerCam_KVM_API35
 serial=emulator-5554
+grpc_port=8554
 run=$(mktemp -d "${RUNNER_TEMP:-/tmp}/timercam-kvm.XXXXXX")
 
 export ANDROID_USER_HOME="$run/android"
 export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export XDG_RUNTIME_DIR="$run/runtime"
 export PULSE_RUNTIME_PATH="$run/pulse-runtime"
 export PULSE_STATE_PATH="$run/pulse-state"
 export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
 export PULSE_COOKIE="$PULSE_RUNTIME_PATH/cookie"
 export PULSE_SOURCE=mic_fixture PULSE_SINK=speaker_fixture
-install -d -m 700 "$ANDROID_AVD_HOME" "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
+install -d -m 700 "$ANDROID_AVD_HOME" "$XDG_RUNTIME_DIR" "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
 head -c 256 /dev/urandom > "$PULSE_COOKIE"
 chmod 600 "$PULSE_COOKIE"
 
 cleanup() {
+    if [ -n "${audio_state_pid:-}" ]; then
+        kill "$audio_state_pid" 2>/dev/null || true
+        wait "$audio_state_pid" 2>/dev/null || true
+    fi
     if [ -n "${mic_trace_pid:-}" ]; then
         kill -INT "$mic_trace_pid" 2>/dev/null || true
         wait "$mic_trace_pid" 2>/dev/null || true
@@ -34,7 +40,7 @@ cleanup() {
         fi
     fi
     if [ -n "${emulator_pid:-}" ]; then
-        timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I CameraService:W MediaRecorder:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
+        timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I TimerCamAudioProbe:I CameraService:W MediaRecorder:W AudioRecord:W AudioFlinger:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
         kill "$emulator_pid" 2>/dev/null || true
     fi
     if [ -n "${pulse_pid:-}" ]; then kill "$pulse_pid" 2>/dev/null || true; fi
@@ -47,6 +53,17 @@ trap cleanup EXIT
 }
 "$emulator" -accel-check | tee "$out/kvm.log"
 printf 'no\n' | "$tools/avdmanager" create avd --name "$avd" --package "$image" --device pixel_6
+
+python3 -m venv "$run/python"
+python="$run/python/bin/python"
+"$python" -m pip --disable-pip-version-check install --only-binary=:all: \
+    grpcio==1.86.1 grpcio-tools==1.78.0 protobuf==6.33.6 > "$out/grpc-install.log" 2>&1 || {
+    tail -25 "$out/grpc-install.log"
+    exit 1
+}
+mkdir -p "$run/proto"
+"$python" -m grpc_tools.protoc -I "$sdk/emulator/lib" --python_out="$run/proto" \
+    --grpc_python_out="$run/proto" "$sdk/emulator/lib/emulator_controller.proto"
 
 cat > "$run/fixture.pa" <<EOF
 load-module module-native-protocol-unix socket=$PULSE_RUNTIME_PATH/native auth-cookie=$PULSE_COOKIE
@@ -70,7 +87,8 @@ mic_trace_pid=$!
 "$adb" start-server
 "$emulator" -avd "$avd" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
     -no-snapshot -no-metrics -crash-report-mode disabled -camera-back emulated -camera-front none \
-    -audio pa -allow-host-audio -cores 2 -memory 3072 -skin 432x960 > "$out/emulator.log" 2>&1 &
+    -audio pa -allow-host-audio -grpc "$grpc_port" -grpc-use-token \
+    -cores 2 -memory 3072 -skin 432x960 > "$out/emulator.log" 2>&1 &
 emulator_pid=$!
 timeout 150 "$adb" -s "$serial" wait-for-device
 deadline=$((SECONDS + 175))
@@ -91,5 +109,23 @@ done
 ffmpeg -nostdin -v error -f pulse -i mic_fixture -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
 python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-reference.m4a" --minimum-seconds 3 --maximum-gap-ms 200 | tee "$out/host-mic-reference.json"
 pactl list source-outputs short | tee "$out/emulator-audio-connection.log"
-python3 -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" \
-    --kvm-preflight-log "$out/kvm.log" 2>&1 | tee "$out/result.log"
+(
+    while :; do
+        date -u +%FT%T.%NZ
+        pactl list source-outputs
+        sleep 4
+    done
+) > "$out/pulse-source-outputs.log" 2>&1 &
+audio_state_pid=$!
+
+emulator_info="$XDG_RUNTIME_DIR/avd/running/pid_${emulator_pid}.ini"
+if [ ! -f "$emulator_info" ]; then
+    emulator_info="$XDG_RUNTIME_DIR/avd/running/pid_${emulator_pid}_info.ini"
+fi
+test -f "$emulator_info"
+ss -H -ltn "sport = :$grpc_port" | awk -v local="127.0.0.1:$grpc_port" '$4 != local { bad=1 } END { exit (NR != 1 || bad) }'
+PYTHONPATH="$run/proto" "$python" -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" \
+    --kvm-preflight-log "$out/kvm.log" --emulator-info "$emulator_info" --grpc-port "$grpc_port" \
+    2>&1 | tee "$out/result.log"
+python3 "$project/qa/check_fixture_audio.py" "$out/injected-mic-trace.wav" --minimum-seconds 90 \
+    --maximum-gap-ms 200 | tee "$out/injected-mic-trace.json"
