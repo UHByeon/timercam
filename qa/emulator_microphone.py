@@ -18,6 +18,7 @@ from emulator_controller_pb2_grpc import EmulatorControllerStub
 RATE = 48_000
 PACKET_SECONDS = 0.02
 SAMPLES_PER_PACKET = round(RATE * PACKET_SECONDS)
+PREFILL_SECONDS = 0.20
 
 
 class VirtualMicrophone:
@@ -42,7 +43,9 @@ class VirtualMicrophone:
         audio_format = AudioFormat(samplingRate=RATE, channels=AudioFormat.Mono,
                                    format=AudioFormat.AUD_FMT_S16, mode=AudioFormat.MODE_UNSPECIFIED)
         self.trace.with_suffix(".start.txt").write_text(f"{time.time():.6f}\n", encoding="utf-8")
-        start = deadline = time.monotonic()
+        start = time.monotonic()
+        # The blocking emulator queue holds about 300 ms. Prime it below that limit.
+        deadline = start - PREFILL_SECONDS
         with (wave.open(str(self.trace), "wb") as capture,
               self.trace.with_suffix(".progress.tsv").open("w", encoding="utf-8", buffering=1) as progress):
             capture.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
@@ -57,7 +60,7 @@ class VirtualMicrophone:
                     progress.write(f"{time.monotonic() - start:.3f}\t{packet_count * PACKET_SECONDS:.2f}\n")
                 yield AudioPacket(format=audio_format, audio=packet)
                 offset = (offset + packet_bytes) % len(tone)
-                deadline = max(deadline + PACKET_SECONDS, time.monotonic() - 0.25)
+                deadline = max(deadline + PACKET_SECONDS, time.monotonic() - PREFILL_SECONDS)
 
     def __enter__(self):
         try:
@@ -70,6 +73,10 @@ class VirtualMicrophone:
                     return self
                 time.sleep(0.1)
             raise RuntimeError("The gRPC microphone stream did not take over the emulator audio input.")
+        except grpc.RpcError as error:
+            self.stop.set()
+            self.close()
+            raise RuntimeError(f"Could not attach the emulator microphone: {error.code().name}") from error
         except BaseException:
             self.stop.set()
             self.close()
@@ -82,6 +89,8 @@ class VirtualMicrophone:
             self.stream.result(timeout=4)
         except grpc.FutureTimeoutError:
             self.stream.cancel()
+        except grpc.RpcError as error:
+            raise RuntimeError(f"Emulator microphone stream failed: {error.code().name}") from error
         finally:
             self.close()
 
@@ -96,5 +105,8 @@ class VirtualMicrophone:
 
     def check_running(self):
         if self.stream.done():
-            self.stream.result()
+            try:
+                self.stream.result()
+            except grpc.RpcError as error:
+                raise RuntimeError(f"Emulator microphone stream stopped: {error.code().name}") from error
             raise RuntimeError("The gRPC microphone stream closed during recording.")

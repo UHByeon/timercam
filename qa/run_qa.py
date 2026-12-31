@@ -77,6 +77,7 @@ def main():
                         help="Result of the successful KVM probe before launching the emulator with -accel on")
     parser.add_argument("--emulator-info", type=Path, required=True)
     parser.add_argument("--grpc-port", type=int, required=True)
+    parser.add_argument("--grpc-only", action="store_true", help="Use authenticated injection without host audio passthrough")
     args = parser.parse_args()
 
     def sdk_tool(folder, name):
@@ -160,8 +161,13 @@ def main():
         return json.loads(line)[key]
 
     def probe(label, source):
+        shell("run-as", PACKAGE, "rm", "-f", "cache/audio-probe.wav")
         report = instrument("audio_probe", 5, f"{label}.log", 45, source=source, inject=label.startswith("grpc-"))
         if not instrumentation_passed(report):
+            try:
+                pull_cache("audio-probe.wav", out / f"{label}-partial.wav")
+            except subprocess.SubprocessError as error:
+                print(f"Partial AudioRecord WAV unavailable: {error}")
             raise RuntimeError(f"Android AudioRecord probe failed. See {label}.log.")
         clip = out / f"{label}.wav"
         pull_cache("audio-probe.wav", clip)
@@ -247,14 +253,22 @@ def main():
     try:
         shell("input", "keyevent", "KEYCODE_WAKEUP")
         shell("wm", "dismiss-keyguard")
-        with closing(emulator_mic(out.parent / "host-passthrough.wav")) as microphone:
-            microphone.set_host_passthrough(True)
-        if qualify_microphone("PulseAudio", "pulse"):
-            verify_timer_cam("PulseAudio", False)
-        elif qualify_microphone("Virtual microphone", "grpc"):
-            verify_timer_cam("the virtual microphone", True)
+        if args.grpc_only:
+            if not evaluate("Virtual microphone → Android AudioRecord CAMCORDER", probe, "grpc-camcorder", 5):
+                evaluate("Virtual microphone → Android AudioRecord MIC", probe, "grpc-mic", 1)
+            evaluate("Virtual microphone → Android MediaRecorder", platform_control, "grpc")
+            evaluate("TimerCam with display on", app_baseline, True)
+            if not evaluate("TimerCam with 90-second lock and automatic save", lock_test, True):
+                raise RuntimeError("TimerCam failed the locked recording with the virtual microphone.")
         else:
-            raise RuntimeError("No emulator input passed the Android microphone checks.")
+            with closing(emulator_mic(out.parent / "host-passthrough.wav")) as microphone:
+                microphone.set_host_passthrough(True)
+            if qualify_microphone("PulseAudio", "pulse"):
+                verify_timer_cam("PulseAudio", False)
+            elif qualify_microphone("Virtual microphone", "grpc"):
+                verify_timer_cam("the virtual microphone", True)
+            else:
+                raise RuntimeError("No emulator input passed the Android microphone checks.")
         print(f"PASS: 90-second locked recording, automatic save, video and audio. Evidence: {out}")
     finally:
         shell("cmd", "lock_settings", "set-disabled", previous)
