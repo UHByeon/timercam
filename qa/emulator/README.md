@@ -2,6 +2,8 @@
 
 The module applies only to the disposable Android 15 AVD used for recording QA.
 The Android application package continues to use the device's normal audio stack.
+The workflow patches the logical vendor volume in a scratch copy of the pinned
+system image and checks the module hash from inside the booted guest.
 
 The source base is Android Common Kernel commit
 [dd9c02ccfe27152c269eec860e74f845b94647e9](https://android.googlesource.com/kernel/common/+/dd9c02ccfe27152c269eec860e74f845b94647e9).

@@ -45,9 +45,19 @@ trap cleanup EXIT
 }
 "$emulator" -accel-check | tee "$out/kvm.log"
 module="$project/qa/emulator/virtio_snd.ko"
-vendor_image="$run/vendor-timercam.img"
-python3 "$project/qa/emulator/make_vendor.py" "$image_dir" "$module" "$vendor_image"     > "$out/vendor-image.log" 2>&1 || {
-    cat "$out/vendor-image.log"
+avd_images="$run/images"
+mkdir "$avd_images"
+for image_file in "$image_dir"/*; do
+    name=${image_file##*/}
+    case "$name" in
+        system.img|*.qcow2) continue ;;
+    esac
+    ln -s "$image_file" "$avd_images/$name"
+done
+system_image="$avd_images/system.img"
+python3 "$project/qa/emulator/make_avd_system.py" "$image_dir" "$module" "$system_image" \
+    > "$out/system-image.log" 2>&1 || {
+    cat "$out/system-image.log"
     exit 1
 }
 printf 'no\n' | "$tools/avdmanager" create avd --name "$avd" --package "$image" --device pixel_6
@@ -65,7 +75,7 @@ mkdir -p "$run/proto"
 
 "$adb" start-server
 # Keep the guest VirtIO microphone, with audio supplied by the authenticated controller.
-"$emulator" -avd "$avd" -vendor "$vendor_image" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
+"$emulator" -avd "$avd" -sysdir "$avd_images" -system "$system_image" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
     -no-snapshot -no-metrics -crash-report-mode disabled -camera-back emulated -camera-front none \
     -audio none -allow-host-audio -grpc "$grpc_port" -grpc-use-token \
     -cores 2 -memory 3072 -skin 432x960 -show-kernel > "$out/emulator.log" 2>&1 &
@@ -85,13 +95,38 @@ while :; do
     fi
     sleep 3
 done
-# The vendor builder verifies the module bytes. The guest boot log confirms
-# the kernel actually loaded that module, without elevated ADB access.
-if ! grep -F 'Loaded kernel module /vendor/lib/modules/virtio_snd.ko' "$out/emulator.log"     | tee "$out/guest-module.log"; then
+# Verify the kernel load and the module bytes from the logical partition
+# Android actually mounted. Only the disposable userdebug guest is inspected.
+if ! grep -F 'Loaded kernel module /vendor/lib/modules/virtio_snd.ko' "$out/emulator.log" \
+    | tee "$out/guest-module.log"; then
     echo "The Android kernel did not report loading the VirtIO sound module."
     exit 1
 fi
-timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards     > "$out/guest-sound-card.log" 2>&1 || true
+
+guest_adb_mode() {
+    local mode=$1 uid=$2
+    local deadline=$((SECONDS + 25))
+    timeout 10 "$adb" -s "$serial" "$mode"
+    until [[ "$(timeout 4 "$adb" -s "$serial" shell id -u 2>/dev/null | tr -d '\r' || true)" == "$uid" ]]; do
+        if (( SECONDS >= deadline )); then
+            echo "The guest ADB did not switch to $mode."
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+guest_adb_mode root 0
+guest_module=$(timeout 10 "$adb" -s "$serial" shell sha256sum /vendor/lib/modules/virtio_snd.ko | tr -d '\r')
+printf '%s\n' "$guest_module" | tee -a "$out/guest-module.log"
+timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards \
+    > "$out/guest-sound-card.log" 2>&1 || true
+guest_adb_mode unroot 2000
+read -r expected_hash _ < <(sha256sum "$module")
+if [[ "$guest_module" != "$expected_hash "* ]]; then
+    echo "The guest did not mount the expected VirtIO module."
+    exit 1
+fi
 
 shopt -s nullglob
 registrations=()
