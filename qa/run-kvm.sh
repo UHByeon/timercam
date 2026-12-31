@@ -49,6 +49,10 @@ cleanup() {
         timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I TimerCamAudioProbe:I CameraService:W MediaRecorder:W AudioRecord:W AudioFlinger:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
         kill "$emulator_pid" 2>/dev/null || true
     fi
+    if [ -n "${tone_pid:-}" ]; then
+        kill "$tone_pid" 2>/dev/null || true
+        wait "$tone_pid" 2>/dev/null || true
+    fi
     if [ -n "${pulse_pid:-}" ]; then kill "$pulse_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
@@ -71,9 +75,10 @@ mkdir -p "$run/proto"
 "$python" -m grpc_tools.protoc -I "$sdk/emulator/lib" --python_out="$run/proto" \
     --grpc_python_out="$run/proto" "$sdk/emulator/lib/emulator_controller.proto"
 
+# Feed the FIFO at recording cadence. The built-in sine source posts two-second blocks.
 cat > "$run/fixture.pa" <<EOF
 load-module module-native-protocol-unix socket=$PULSE_RUNTIME_PATH/native auth-cookie=$PULSE_COOKIE
-load-module module-sine-source source_name=mic_fixture rate=48000 frequency=997
+load-module module-pipe-source source_name=mic_fixture file=$run/mic.pcm rate=48000 channels=1 format=s16le
 load-module module-null-sink sink_name=speaker_fixture rate=48000 channels=2 channel_map=stereo
 set-default-source mic_fixture
 set-default-sink speaker_fixture
@@ -85,7 +90,9 @@ for _ in {1..15}; do
     sleep 1
 done
 pactl list sources short | tee "$out/audio-sources.log"
-pactl set-source-volume mic_fixture 50%
+test -p "$run/mic.pcm"
+"$python" "$project/qa/write_pulse_tone.py" "$run/mic.pcm" > "$out/mic-fixture.log" 2>&1 &
+tone_pid=$!
 date -u +%FT%T.%NZ > "$out/host-mic-trace-start.txt"
 ffmpeg -nostdin -v error -f pulse -i mic_fixture -ar 8000 -ac 1 -c:a pcm_s16le "$out/host-mic-trace.wav" > "$out/host-mic-trace.log" 2>&1 &
 mic_trace_pid=$!
@@ -113,7 +120,11 @@ while :; do
 done
 timeout 10 "$adb" -s "$serial" shell cat /proc/asound/cards > "$out/guest-sound-card.log" 2>&1 || true
 
-ffmpeg -nostdin -v error -f pulse -i mic_fixture -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
+if ! kill -0 "$tone_pid" 2>/dev/null; then
+    tail -20 "$out/mic-fixture.log"
+    exit 1
+fi
+timeout 12 ffmpeg -nostdin -v error -f pulse -i mic_fixture -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
 python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-reference.m4a" --minimum-seconds 3 --maximum-gap-ms 200 | tee "$out/host-mic-reference.json"
 pactl list source-outputs short | tee "$out/emulator-audio-connection.log"
 (
