@@ -118,12 +118,28 @@ pactl list source-outputs short | tee "$out/emulator-audio-connection.log"
 ) > "$out/pulse-source-outputs.log" 2>&1 &
 audio_state_pid=$!
 
-emulator_info="$XDG_RUNTIME_DIR/avd/running/pid_${emulator_pid}.ini"
-if [ ! -f "$emulator_info" ]; then
-    emulator_info="$XDG_RUNTIME_DIR/avd/running/pid_${emulator_pid}_info.ini"
+shopt -s nullglob
+registrations=()
+for registration in "$XDG_RUNTIME_DIR"/avd/running/pid_*.ini; do
+    if grep -Fxq "grpc.port=$grpc_port" "$registration"; then
+        registrations+=("$registration")
+    fi
+done
+if (( ${#registrations[@]} != 1 )); then
+    echo "Expected one private emulator registration for gRPC port $grpc_port, found ${#registrations[@]}." >&2
+    exit 1
 fi
-test -f "$emulator_info"
-ss -H -ltn "sport = :$grpc_port" | awk -v local="127.0.0.1:$grpc_port" '$4 != local { bad=1 } END { exit (NR != 1 || bad) }'
+emulator_info=${registrations[0]}
+ss -H -ltn "sport = :$grpc_port" > "$out/grpc-listener.log"
+if ! awk -v port="$grpc_port" '
+    $4 == "127.0.0.1:" port || $4 == "[::ffff:127.0.0.1]:" port || $4 == "[::1]:" port { local_count++; next }
+    { other_count++ }
+    END { exit (!local_count || other_count) }
+' "$out/grpc-listener.log"; then
+    echo "Expected the authenticated emulator gRPC listener on loopback only." >&2
+    cat "$out/grpc-listener.log" >&2
+    exit 1
+fi
 PYTHONPATH="$run/proto" "$python" -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" \
     --kvm-preflight-log "$out/kvm.log" --emulator-info "$emulator_info" --grpc-port "$grpc_port" \
     2>&1 | tee "$out/result.log"
