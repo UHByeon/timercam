@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd)
+out="$project/evidence"
+mkdir -p "$out"
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is unavailable}}
+tools="$sdk/cmdline-tools/latest/bin"
+emulator="$sdk/emulator/emulator"
+adb="$sdk/platform-tools/adb"
+image='system-images;android-35;default;x86_64'
+avd=TimerCam_KVM_API35
+serial=emulator-5554
+run=$(mktemp -d "${RUNNER_TEMP:-/tmp}/timercam-kvm.XXXXXX")
+
+export ANDROID_USER_HOME="$run/android"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export PULSE_RUNTIME_PATH="$run/pulse-runtime"
+export PULSE_STATE_PATH="$run/pulse-state"
+export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+export PULSE_COOKIE="$PULSE_RUNTIME_PATH/cookie"
+export PULSE_SOURCE=mic_fixture.monitor PULSE_SINK=speaker_fixture
+install -d -m 700 "$ANDROID_AVD_HOME" "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
+head -c 256 /dev/urandom > "$PULSE_COOKIE"
+chmod 600 "$PULSE_COOKIE"
+
+cleanup() {
+    if [ -n "${emulator_pid:-}" ]; then
+        timeout 15 "$adb" -s "$serial" logcat -d -v threadtime -s TimerCamCamera:I CameraService:W MediaRecorder:W AndroidRuntime:E '*:S' > "$out/android-recording.log" 2>&1 || true
+        kill "$emulator_pid" 2>/dev/null || true
+    fi
+    if [ -n "${tone_pid:-}" ]; then kill "$tone_pid" 2>/dev/null || true; fi
+    if [ -n "${pulse_pid:-}" ]; then kill "$pulse_pid" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+"$tools/sdkmanager" --install emulator platform-tools "$image" > "$out/sdk-install.log" 2>&1 || {
+    tail -40 "$out/sdk-install.log"
+    exit 1
+}
+"$emulator" -accel-check | tee "$out/kvm.log"
+printf 'no\n' | "$tools/avdmanager" create avd --name "$avd" --package "$image" --device pixel_6
+
+cat > "$run/fixture.pa" <<EOF
+load-module module-native-protocol-unix socket=$PULSE_RUNTIME_PATH/native auth-cookie=$PULSE_COOKIE
+load-module module-null-sink sink_name=mic_fixture rate=48000 channels=1 channel_map=mono
+load-module module-null-sink sink_name=speaker_fixture rate=48000 channels=2 channel_map=stereo
+set-default-source mic_fixture.monitor
+set-default-sink speaker_fixture
+EOF
+pulseaudio -nF "$run/fixture.pa" --daemonize=no --use-pid-file=no --high-priority=no --realtime=no --exit-idle-time=-1 > "$out/pulse.log" 2>&1 &
+pulse_pid=$!
+for _ in {1..15}; do
+    if pactl info >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+pactl list sources short | tee "$out/audio-sources.log"
+ffmpeg -nostdin -v error -re -f lavfi -i 'sine=frequency=997:sample_rate=48000' -ac 1 -f pulse -device mic_fixture timercam-test-tone > "$out/test-tone.log" 2>&1 &
+tone_pid=$!
+
+"$adb" start-server
+"$emulator" -avd "$avd" -port 5554 -accel on -gpu swiftshader -qt-hide-window -no-boot-anim \
+    -no-snapshot -no-metrics -crash-report-mode disabled -camera-back emulated -camera-front none \
+    -audio pa -allow-host-audio -cores 2 -memory 3072 -skin 432x960 > "$out/emulator.log" 2>&1 &
+emulator_pid=$!
+timeout 150 "$adb" -s "$serial" wait-for-device
+deadline=$((SECONDS + 175))
+while :; do
+    state=$(timeout 12 "$adb" -s "$serial" shell 'getprop sys.boot_completed; am get-started-user-state 0; service check media.camera' 2>/dev/null | tr -d '\r' || true)
+    if [[ "$state" == $'1\nRUNNING_UNLOCKED\nService media.camera: found' ]]; then
+        printf '%s\n' "$state" > "$out/guest-ready.log"
+        break
+    fi
+    if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+        printf '%s\n' "$state" > "$out/guest-ready.log"
+        tail -45 "$out/emulator.log"
+        exit 1
+    fi
+    sleep 3
+done
+
+ffmpeg -nostdin -v error -f pulse -i mic_fixture.monitor -t 3.1 -c:a aac "$out/host-mic-reference.m4a"
+python3 "$project/qa/check_fixture_audio.py" "$out/host-mic-reference.m4a" --minimum-seconds 3 --maximum-gap-ms 200 | tee "$out/host-mic-reference.json"
+pactl list source-outputs short | tee "$out/emulator-audio-connection.log"
+python3 -u "$project/qa/run_qa.py" "$serial" --sdk "$sdk" --output "$out/capture" 2>&1 | tee "$out/result.log"

@@ -1,0 +1,132 @@
+"""Run the TimerCam keyguard and recording checks on a dedicated Android emulator."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+PACKAGE = "com.timercam.app"
+RUNNER = f"{PACKAGE}.test/{PACKAGE}.RecordingInstrumentation"
+ROOT = Path(__file__).resolve().parent
+
+
+def command(args, timeout=30):
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    return result.returncode, result.stdout
+
+
+def checked(args, timeout=30, log=None):
+    try:
+        status, output = command(args, timeout)
+    except subprocess.TimeoutExpired as error:
+        if log:
+            log.write_bytes(error.stdout or b"")
+        raise
+    if log:
+        log.write_text(output, encoding="utf-8")
+    if status:
+        raise RuntimeError(f"{Path(args[0]).name} exited {status}\n{output}")
+    return output.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("serial", help="ADB serial of the dedicated, booted test emulator")
+    parser.add_argument("--sdk", default=os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
+    parser.add_argument("--output", type=Path, default=Path("timercam-qa-evidence"))
+    args = parser.parse_args()
+
+    def sdk_tool(folder, name):
+        executable = name + (".exe" if os.name == "nt" else "")
+        return str(Path(args.sdk) / folder / executable) if args.sdk else shutil.which(name) or name
+
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    checked([sdk_tool("emulator", "emulator"), "-accel-check"], log=out / "acceleration.log")
+    adb = [sdk_tool("platform-tools", "adb"), "-s", args.serial]
+
+    def shell(*parts, timeout=30):
+        return checked([*adb, "shell", *parts], timeout=timeout)
+
+    if "1" not in (shell("getprop", "ro.kernel.qemu"), shell("getprop", "ro.boot.qemu")):
+        raise RuntimeError("Select a dedicated Android emulator. This test does not run on phones.")
+    if shell("getprop", "sys.boot_completed") != "1":
+        raise RuntimeError("Wait for Android to finish booting before trying again.")
+
+    def instrument(mode, seconds, log_name, timeout):
+        print(f"Running {mode} recording for {seconds} seconds", flush=True)
+        return checked([*adb, "shell", "am", "instrument", "-w", "-r", "-e", "mode", mode,
+                        "-e", "duration", str(seconds), "-e", "resolution", "1", "-e", "microphone", "true",
+                        "-e", "lock_immediately", "true", RUNNER], timeout=timeout, log=out / log_name)
+
+    def instrumentation_passed(output):
+        return "TimerCam QA PASS" in output and "INSTRUMENTATION_CODE: -1" in output
+
+    def inspect_audio(file, minimum):
+        output = checked([sys.executable, str(ROOT / "check_fixture_audio.py"), str(file),
+                          "--minimum-seconds", str(minimum), "--maximum-gap-ms", "200"],
+                         timeout=60, log=out / f"{file.stem}-audio.json")
+        print(output)
+
+    checked([*adb, "install", "-r", "-g", str(ROOT / "timercam-debug.apk")], timeout=120,
+            log=out / "install-app.log")
+    checked([*adb, "install", "-r", str(ROOT / "timercam-instrumentation.apk")], timeout=120,
+            log=out / "install-instrumentation.log")
+    previous = shell("cmd", "lock_settings", "get-disabled")
+    if previous not in {"true", "false"}:
+        raise RuntimeError("Cannot read the test emulator's keyguard setting.")
+    try:
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
+        try:
+            platform = instrument("platform", 30, "platform.log", 100)
+            control = out / "platform.mp4"
+            with control.open("wb") as media:
+                subprocess.run([*adb, "exec-out", "run-as", PACKAGE, "cat", "cache/platform-control.mp4"],
+                               stdout=media, check=True, timeout=30)
+            inspect_audio(control, 29)
+            if not instrumentation_passed(platform):
+                raise RuntimeError("Android control instrumentation did not pass. See platform.log.")
+            line = next(line for line in platform.splitlines() if line.startswith('{"platform_control":'))
+            clip = json.loads(line)["platform_control"]
+            seconds = clip["duration_ms"] / 1_000
+            if (abs(seconds - 30) > 1 or abs(clip["wall_elapsed_ms"] - 30_000) > 1_000
+                    or clip["last_video_pts_us"] < 29_000_000 or clip["max_video_gap_us"] > 250_000
+                    or clip["video_frames"] < 24 * seconds or abs(clip["audio_duration_us"] - 30_000_000) > 1_000_000):
+                raise RuntimeError("The emulator failed the Camera2 and MediaRecorder control. See platform.log.")
+            print("Camera2 and MediaRecorder control passed.")
+        except (OSError, RuntimeError, subprocess.SubprocessError, StopIteration, ValueError, KeyError) as error:
+            print(f"Platform control incomplete or failed: {error}")
+            shell("am", "force-stop", PACKAGE)
+
+        shell("cmd", "lock_settings", "set-disabled", "false")
+        shell("wm", "dismiss-keyguard")
+        locked = instrument("all", 90, "locked.log", 210)
+        name = re.search(r"MediaStore finalized (TimerCam_[0-9A-Za-z_.-]+\.mp4) with the display still off", locked)
+        if name is None:
+            raise RuntimeError("No published MP4 was reported while the display was off. See locked.log.")
+        saved = out / "locked.mp4"
+        checked([*adb, "pull", f"/sdcard/Movies/TimerCam/{name[1]}", str(saved)], timeout=90)
+        checked(["ffprobe", "-v", "error", "-show_entries", "format=duration,size:stream=codec_name,codec_type,"
+                 "duration,nb_frames,avg_frame_rate", "-of", "json", str(saved)], log=out / "locked-ffprobe.json")
+        checked(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(saved), "-map", "0", "-f", "null", "-"],
+                timeout=60, log=out / "locked-decode.log")
+        inspect_audio(saved, 89)
+        if not instrumentation_passed(locked):
+            raise RuntimeError("The locked recording did not pass the Android instrumentation checks. See locked.log.")
+        print(f"PASS: 90-second locked recording, automatic save, video and audio. Evidence: {out}")
+    finally:
+        shell("cmd", "lock_settings", "set-disabled", previous)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.SubprocessError, StopIteration, ValueError, KeyError) as error:
+        print(f"Test incomplete or failed: {error}", file=sys.stderr)
+        sys.exit(1)
